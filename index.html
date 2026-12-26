@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>會議即時雙語字幕 (雙向互譯 + 混音 + AI 摘要)</title>
+  <title>會議即時雙語字幕 (雙向互譯 + 速度切換 + AI 摘要)</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -147,6 +147,11 @@
     <option value="單向-英文">➡️ 單向翻譯成：英文</option>
     <option value="單向-日文">➡️ 單向翻譯成：日文</option>
   </select>
+  <select id="speedPreset" title="可於會議中隨時切換出字速度">
+    <option value="fast">⚡ 出字速度：極速 (4秒)</option>
+    <option value="balanced" selected>⚖️ 出字速度：平衡 (6秒)</option>
+    <option value="full">📝 出字速度：完整 (12秒)</option>
+  </select>
   <select id="vadThreshold" title="靜音偵測靈敏度">
     <option value="12">收音：安靜環境 (靈敏)</option>
     <option value="18" selected>收音：一般會議室 (預設)</option>
@@ -183,6 +188,7 @@
   const apiKeyEl = document.getElementById('apiKey');
   const sourceEl = document.getElementById('audioSource');
   const langEl = document.getElementById('targetLang');
+  const speedPresetEl = document.getElementById('speedPreset');
   const vadThresholdEl = document.getElementById('vadThreshold');
   const startBtn = document.getElementById('startBtn');
   const stopBtn = document.getElementById('stopBtn');
@@ -201,6 +207,26 @@
   apiKeyEl.value = localStorage.getItem('openai_sub_key') || '';
   apiKeyEl.addEventListener('change', () => localStorage.setItem('openai_sub_key', apiKeyEl.value.trim()));
 
+  // 出字速度預設設定（支援會議中即時切換）
+  const SPEED_PRESETS = {
+    fast:     { label: '極速 (4秒)',  minMs: 1200, maxMs: 4000,  silenceMs: 350 },
+    balanced: { label: '平衡 (6秒)',  minMs: 1500, maxMs: 6000,  silenceMs: 500 },
+    full:     { label: '完整 (12秒)', minMs: 2500, maxMs: 12000, silenceMs: 800 }
+  };
+
+  const savedSpeed = localStorage.getItem('openai_sub_speed');
+  if (savedSpeed && SPEED_PRESETS[savedSpeed]) {
+    speedPresetEl.value = savedSpeed;
+  }
+  speedPresetEl.addEventListener('change', () => {
+    localStorage.setItem('openai_sub_speed', speedPresetEl.value);
+    if (isRecording) {
+      const preset = SPEED_PRESETS[speedPresetEl.value] || SPEED_PRESETS.balanced;
+      const modeLabel = sourceEl.value === 'both' ? '雙向混音聆聽中' : '智慧聆聽中';
+      statusEl.textContent = `狀態：🔴 ${modeLabel}｜目前模式：${preset.label}`;
+    }
+  });
+
   // 狀態變數
   let isRecording = false;
   let rawStreams = [];
@@ -211,10 +237,7 @@
   let vadTimer = null;
   let wakeLock = null;
 
-  // VAD 智慧靜音切段參數
-  const MIN_CHUNK_MS = 2500;   // 最短錄音時間 (2.5 秒)
-  const MAX_CHUNK_MS = 12000;  // 最長強制切段 (12 秒)
-  const SILENCE_MS = 800;      // 靜音持續 0.8 秒視為講完一句
+  // VAD 動態計時狀態
   let chunkStartTime = 0;
   let silenceStart = 0;
   let hasSpokenInChunk = false;
@@ -326,7 +349,8 @@
       startBtn.style.display = 'none';
       stopBtn.style.display = 'inline-block';
       const modeLabel = mode === 'both' ? '雙向混音聆聽中' : '智慧聆聽中';
-      statusEl.textContent = `狀態：🔴 ${modeLabel}（會在停頓時自動翻譯）...`;
+      const preset = SPEED_PRESETS[speedPresetEl.value] || SPEED_PRESETS.balanced;
+      statusEl.textContent = `狀態：🔴 ${modeLabel}｜目前模式：${preset.label}`;
 
       await requestWakeLock();
       startVADLoop();
@@ -367,6 +391,7 @@
       analyser.getByteFrequencyData(dataArray);
       const avgVolume = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
       const threshold = Number(vadThresholdEl.value) || 18;
+      const preset = SPEED_PRESETS[speedPresetEl.value] || SPEED_PRESETS.balanced;
 
       // 更新音量條
       const pct = Math.min(100, Math.round((avgVolume / 60) * 100));
@@ -381,15 +406,15 @@
         silenceStart = 0;
       } else {
         if (!silenceStart) silenceStart = now;
-        // 條件 A：已錄滿 2.5 秒且停頓超過 0.8 秒 → 自然切段
-        if (elapsed >= MIN_CHUNK_MS && (now - silenceStart) >= SILENCE_MS) {
+        // 條件 A：已錄滿最短時間且停頓超過靜音門檻 → 自然切段
+        if (elapsed >= preset.minMs && (now - silenceStart) >= preset.silenceMs) {
           recorder.stop();
           return;
         }
       }
 
-      // 條件 B：連續講超過 12 秒 → 強制切段
-      if (elapsed >= MAX_CHUNK_MS) {
+      // 條件 B：連續講超過該模式上限秒數 → 強制切段
+      if (elapsed >= preset.maxMs) {
         recorder.stop();
       }
     }, 100);
