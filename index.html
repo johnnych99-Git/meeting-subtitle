@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>會議即時雙語字幕 (VAD + 上下文 + AI 摘要)</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f8fafc;
+      --sub: #94a3b8;
+      --accent: #38bdf8;
+      --danger: #ef4444;
+      --purple: #a855f7;
+      --green: #22c55e;
+    }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100dvh; }
+    header {
+      padding: 12px 16px;
+      background: var(--card);
+      border-bottom: 1px solid #334155;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    input, select, button {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: var(--text);
+      font-size: 14px;
+    }
+    input[type="password"] { flex: 1; min-width: 160px; }
+    button { cursor: pointer; font-weight: 600; border: none; transition: 0.2s; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-start { background: var(--accent); color: #0f172a; }
+    .btn-stop { background: var(--danger); color: white; display: none; }
+    .btn-summary { background: var(--purple); color: white; }
+    .btn-export { background: #334155; color: var(--text); }
+    .status-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 2px;
+      font-size: 13px;
+      color: var(--sub);
+    }
+    .meter-wrap {
+      width: 72px;
+      height: 8px;
+      background: #0f172a;
+      border-radius: 99px;
+      overflow: hidden;
+      border: 1px solid #334155;
+      flex-shrink: 0;
+    }
+    .meter-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--green);
+      transition: width 0.08s linear;
+    }
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card {
+      background: var(--card);
+      padding: 14px 16px;
+      border-radius: 12px;
+      border-left: 4px solid var(--accent);
+    }
+    .orig { font-size: 14px; color: var(--sub); margin-bottom: 6px; line-height: 1.45; }
+    .trans { font-size: 18px; color: var(--text); font-weight: 500; line-height: 1.5; }
+    .time { font-size: 11px; color: #64748b; float: right; margin-left: 8px; }
+
+    /* 摘要彈出視窗 */
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.75);
+      z-index: 100;
+      justify-content: center;
+      align-items: center;
+      padding: 16px;
+    }
+    .modal-box {
+      background: var(--card);
+      width: 100%;
+      max-width: 680px;
+      max-height: 85dvh;
+      border-radius: 14px;
+      border: 1px solid #475569;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-header {
+      padding: 14px 16px;
+      border-bottom: 1px solid #334155;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 600;
+      font-size: 16px;
+    }
+    .modal-body {
+      padding: 16px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      line-height: 1.6;
+      font-size: 15px;
+      color: #e2e8f0;
+    }
+    .modal-footer {
+      padding: 12px 16px;
+      border-top: 1px solid #334155;
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+
+<header>
+  <input type="password" id="apiKey" placeholder="貼上 OpenAI API Key (sk-...)" />
+  <select id="audioSource">
+    <option value="mic">🎙️ 麥克風 (iPhone / 電腦通用)</option>
+    <option value="tab">💻 會議分頁音訊 (僅限電腦 Chrome/Edge)</option>
+  </select>
+  <select id="targetLang">
+    <option value="繁體中文">翻譯成：繁體中文</option>
+    <option value="英文">翻譯成：英文</option>
+    <option value="日文">翻譯成：日文</option>
+  </select>
+  <select id="vadThreshold" title="靜音偵測靈敏度">
+    <option value="12">收音：安靜環境 (靈敏)</option>
+    <option value="18" selected>收音：一般會議室 (預設)</option>
+    <option value="28">收音：吵雜環境 (抗噪)</option>
+  </select>
+  <button id="startBtn" class="btn-start">開始字幕</button>
+  <button id="stopBtn" class="btn-stop">停止</button>
+  <button id="summaryBtn" class="btn-summary">✨ 總結重點</button>
+  <button id="exportBtn" class="btn-export">匯出紀錄</button>
+  <div class="status-row">
+    <div class="meter-wrap" title="即時音量指示"><div id="meterBar" class="meter-bar"></div></div>
+    <div id="status">狀態：待機中（API Key 僅儲存在本機瀏覽器）</div>
+  </div>
+</header>
+
+<main id="transcript"></main>
+
+<!-- 會議摘要彈出視窗 -->
+<div id="summaryModal" class="modal-overlay">
+  <div class="modal-box">
+    <div class="modal-header">
+      <span>✨ AI 會議重點與待辦事項</span>
+      <button id="closeModalBtn" class="btn-export" style="padding: 4px 10px;">✕</button>
+    </div>
+    <div id="summaryContent" class="modal-body"></div>
+    <div class="modal-footer">
+      <button id="copySummaryBtn" class="btn-start">複製摘要</button>
+      <button id="closeModalBtn2" class="btn-export">關閉</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  const apiKeyEl = document.getElementById('apiKey');
+  const sourceEl = document.getElementById('audioSource');
+  const langEl = document.getElementById('targetLang');
+  const vadThresholdEl = document.getElementById('vadThreshold');
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const summaryBtn = document.getElementById('summaryBtn');
+  const exportBtn = document.getElementById('exportBtn');
+  const statusEl = document.getElementById('status');
+  const meterBar = document.getElementById('meterBar');
+  const transcriptEl = document.getElementById('transcript');
+
+  const summaryModal = document.getElementById('summaryModal');
+  const summaryContent = document.getElementById('summaryContent');
+  const copySummaryBtn = document.getElementById('copySummaryBtn');
+  const closeModalBtn = document.getElementById('closeModalBtn');
+  const closeModalBtn2 = document.getElementById('closeModalBtn2');
+
+  apiKeyEl.value = localStorage.getItem('openai_sub_key') || '';
+  apiKeyEl.addEventListener('change', () => localStorage.setItem('openai_sub_key', apiKeyEl.value.trim()));
+
+  // 狀態變數
+  let isRecording = false;
+  let activeStream = null;
+  let audioStream = null;
+  let recorder = null;
+  let audioCtx = null;
+  let analyser = null;
+  let vadTimer = null;
+  let wakeLock = null;
+
+  // VAD 智慧靜音切段參數
+  const MIN_CHUNK_MS = 2500;   // 最短錄音時間 (2.5 秒)
+  const MAX_CHUNK_MS = 12000;  // 最長強制切段 (12 秒)
+  const SILENCE_MS = 800;      // 靜音持續 0.8 秒視為講完一句
+  let chunkStartTime = 0;
+  let silenceStart = 0;
+  let hasSpokenInChunk = false;
+
+  // 字幕紀錄、上下文滑動視窗與循序處理佇列
+  const logs = [];
+  const recentHistory = []; // 保留最近 2 句 { orig, trans }
+  const audioQueue = [];
+  let isProcessingQueue = false;
+  let latestSummary = '';
+
+  function getSupportedMimeType() {
+    const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/aac'];
+    return types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  }
+
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator) {
+        wakeLock = await navigator.wakeLock.request('screen');
+      }
+    } catch (_) {}
+  }
+
+  function releaseWakeLock() {
+    if (wakeLock) {
+      wakeLock.release().catch(() => {});
+      wakeLock = null;
+    }
+  }
+
+  startBtn.onclick = async () => {
+    const key = apiKeyEl.value.trim();
+    if (!key) return alert('請先輸入 OpenAI API Key');
+
+    try {
+      if (sourceEl.value === 'tab') {
+        if (!navigator.mediaDevices.getDisplayMedia) {
+          return alert('此裝置不支援擷取分頁音訊，請切換為「麥克風」模式。');
+        }
+        activeStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        const tracks = activeStream.getAudioTracks();
+        if (!tracks.length) {
+          activeStream.getTracks().forEach(t => t.stop());
+          return alert('未偵測到音訊！請在分享視窗中勾選「同時分享分頁音訊」。');
+        }
+        audioStream = new MediaStream(tracks);
+      } else {
+        activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioStream = activeStream;
+      }
+
+      isRecording = true;
+      startBtn.style.display = 'none';
+      stopBtn.style.display = 'inline-block';
+      statusEl.textContent = '狀態：🔴 智慧聆聽中（會在對方停頓時自動翻譯）...';
+
+      await requestWakeLock();
+      startVAD(audioStream);
+      recordChunk();
+    } catch (err) {
+      alert('無法取得音訊權限：' + err.message);
+    }
+  };
+
+  stopBtn.onclick = () => {
+    isRecording = false;
+    clearInterval(vadTimer);
+    vadTimer = null;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+    if (activeStream) {
+      activeStream.getTracks().forEach(t => t.stop());
+      activeStream = null;
+    }
+    releaseWakeLock();
+    meterBar.style.width = '0%';
+    startBtn.style.display = 'inline-block';
+    stopBtn.style.display = 'none';
+    statusEl.textContent = '狀態：已停止';
+  };
+
+  function startVAD(stream) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const source = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+
+    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+    vadTimer = setInterval(() => {
+      if (!isRecording || !recorder || recorder.state !== 'recording') return;
+
+      analyser.getByteFrequencyData(dataArray);
+      const avgVolume = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
+      const threshold = Number(vadThresholdEl.value) || 18;
+
+      // 更新音量條
+      const pct = Math.min(100, Math.round((avgVolume / 60) * 100));
+      meterBar.style.width = pct + '%';
+      meterBar.style.background = avgVolume >= threshold ? '#22c55e' : '#475569';
+
+      const now = Date.now();
+      const elapsed = now - chunkStartTime;
+
+      if (avgVolume >= threshold) {
+        hasSpokenInChunk = true;
+        silenceStart = 0;
+      } else {
+        if (!silenceStart) silenceStart = now;
+        // 條件 A：已錄滿 2.5 秒且停頓超過 0.8 秒 → 自然切段
+        if (elapsed >= MIN_CHUNK_MS && (now - silenceStart) >= SILENCE_MS) {
+          recorder.stop();
+          return;
+        }
+      }
+
+      // 條件 B：連續講超過 12 秒 → 強制切段
+      if (elapsed >= MAX_CHUNK_MS) {
+        recorder.stop();
+      }
+    }, 100);
+  }
+
+  function recordChunk() {
+    if (!isRecording) return;
+    const mimeType = getSupportedMimeType();
+    const chunks = [];
+    chunkStartTime = Date.now();
+    silenceStart = 0;
+    hasSpokenInChunk = false;
+
+    recorder = new MediaRecorder(audioStream, mimeType ? { mimeType } : undefined);
+    recorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+
+    recorder.onstop = () => {
+      const spoke = hasSpokenInChunk;
+      if (spoke && chunks.length > 0) {
+        const blob = new Blob(chunks, { type: mimeType || 'audio/mp4' });
+        const filename = mimeType.includes('mp4') ? 'audio.mp4' : 'audio.webm';
+        if (blob.size >= 4000) {
+          audioQueue.push({ blob, filename });
+          drainQueue();
+        }
+      }
+      if (isRecording) recordChunk();
+    };
+
+    recorder.start();
+  }
+
+  // 確保逐段按順序翻譯，避免上下文錯亂
+  async function drainQueue() {
+    if (isProcessingQueue) return;
+    isProcessingQueue = true;
+    while (audioQueue.length > 0) {
+      const item = audioQueue.shift();
+      await processAudio(item.blob, item.filename);
+    }
+    isProcessingQueue = false;
+  }
+
+  async function processAudio(blob, filename) {
+    const key = apiKeyEl.value.trim();
+    if (!key) return;
+
+    try {
+      // 1. 語音轉文字 (Whisper + 上一句 prompt 銜接)
+      const formData = new FormData();
+      formData.append('file', blob, filename);
+      formData.append('model', 'whisper-1');
+      if (recentHistory.length > 0) {
+        formData.append('prompt', recentHistory[recentHistory.length - 1].orig);
+      }
+
+      const sttRes = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${key}` },
+        body: formData
+      });
+      const sttData = await sttRes.json();
+      if (!sttRes.ok) throw new Error(sttData.error?.message || '語音辨識失敗');
+
+      const text = (sttData.text || '').trim();
+      if (!text || text.length < 2) return;
+
+      // 2. 帶入前 2 句上下文進行翻譯
+      const target = langEl.value;
+      const contextText = recentHistory
+        .map(h => `原文：${h.orig}
+譯文：${h.trans}`)
+        .join('
+---
+');
+
+      const transRes = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          temperature: 0.2,
+          messages: [
+            {
+              role: 'system',
+              content: `你是專業的會議即時口譯員。請參考「前文脈絡」，將「最新句子」自然精準地翻譯成${target}。
+規則：只輸出「最新句子」的譯文，不要重複翻譯前文，也不要加任何解釋或引號。`
+            },
+            {
+              role: 'user',
+              content: contextText
+                ? `【前文脈絡】
+${contextText}
+
+【最新句子】
+${text}`
+                : text
+            }
+          ]
+        })
+      });
+      const transData = await transRes.json();
+      if (!transRes.ok) throw new Error(transData.error?.message || '翻譯失敗');
+
+      const translated = transData.choices?.[0]?.message?.content?.trim() || '';
+      if (!translated) return;
+
+      // 更新滑動上下文視窗（僅保留最新 2 句）
+      recentHistory.push({ orig: text, trans: translated });
+      if (recentHistory.length > 2) recentHistory.shift();
+
+      appendSubtitle(text, translated);
+    } catch (err) {
+      console.error('處理失敗:', err);
+      statusEl.textContent = '狀態：⚠️ ' + err.message;
+    }
+  }
+
+  function appendSubtitle(orig, trans) {
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    logs.push(`[${time}]
+原文：${orig}
+譯文：${trans}
+`);
+
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'time';
+    timeEl.textContent = time;
+
+    const origEl = document.createElement('div');
+    origEl.className = 'orig';
+    origEl.textContent = orig;
+
+    const transEl = document.createElement('div');
+    transEl.className = 'trans';
+    transEl.textContent = trans;
+
+    card.appendChild(timeEl);
+    card.appendChild(origEl);
+    card.appendChild(transEl);
+    transcriptEl.appendChild(card);
+    transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  }
+
+  // 一鍵總結會議重點與待辦事項
+  summaryBtn.onclick = async () => {
+    const key = apiKeyEl.value.trim();
+    if (!key) return alert('請先輸入 OpenAI API Key');
+    if (!logs.length) return alert('目前還沒有任何會議字幕紀錄可供總結');
+
+    summaryBtn.disabled = true;
+    summaryBtn.textContent = '⏳ 整理中...';
+    statusEl.textContent = '狀態：正在呼叫 GPT 生成會議摘要與待辦事項...';
+
+    try {
+      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          temperature: 0.3,
+          messages: [
+            {
+              role: 'system',
+              content: `你是專業的跨國會議秘書。請根據以下會議雙語逐字稿，用「繁體中文」整理出清晰精簡的會議紀錄，包含四個區塊：
+1. 【會議主旨與簡短摘要】（2-3 句話）
+2. 【核心討論重點】（條列式）
+3. 【決議事項】（若無則寫「本次無明確決議」）
+4. 【待辦事項 Action Items】（列出項目、負責人與期限，若逐字稿未提及負責人/期限請標註「待確認」）`
+            },
+            { role: 'user', content: logs.join('
+') }
+          ]
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error?.message || '總結失敗');
+
+      latestSummary = data.choices?.[0]?.message?.content?.trim() || '無法生成摘要';
+      summaryContent.textContent = latestSummary;
+      summaryModal.style.display = 'flex';
+      statusEl.textContent = '狀態：✨ 會議摘要已生成';
+    } catch (err) {
+      alert('總結失敗：' + err.message);
+      statusEl.textContent = '狀態：⚠️ ' + err.message;
+    } finally {
+      summaryBtn.disabled = false;
+      summaryBtn.textContent = '✨ 總結重點';
+    }
+  };
+
+  // 複製摘要與關閉視窗
+  copySummaryBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(latestSummary);
+      copySummaryBtn.textContent = '✅ 已複製';
+      setTimeout(() => copySummaryBtn.textContent = '複製摘要', 2000);
+    } catch {
+      alert('複製失敗，請手動選取文字複製');
+    }
+  };
+
+  const closeModal = () => { summaryModal.style.display = 'none'; };
+  closeModalBtn.onclick = closeModal;
+  closeModalBtn2.onclick = closeModal;
+  summaryModal.onclick = (e) => { if (e.target === summaryModal) closeModal(); };
+
+  // 匯出紀錄（若有摘要會自動附在最上方）
+  exportBtn.onclick = () => {
+    if (!logs.length) return alert('目前還沒有字幕紀錄');
+    let content = '';
+    if (latestSummary) {
+      content += `========== AI 會議重點與待辦事項 ==========
+${latestSummary}
+
+`;
+    }
+    content += `========== 完整雙語逐字稿 ==========
+${logs.join('
+')}`;
+
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `會議紀錄與摘要_${new Date().toISOString().slice(0, 10)}.txt`;
+    a.click();
+  };
+</script>
+</body>
+</html>
