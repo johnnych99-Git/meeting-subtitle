@@ -406,11 +406,8 @@
       // 2. 帶入前 2 句上下文進行翻譯
       const target = langEl.value;
       const contextText = recentHistory
-        .map(h => `原文：${h.orig}
-譯文：${h.trans}`)
-        .join('
----
-');
+        .map(h => `原文：${h.orig}\n譯文：${h.trans}`)
+        .join('\n---\n');
 
       const transRes = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -421,17 +418,12 @@
           messages: [
             {
               role: 'system',
-              content: `你是專業的會議即時口譯員。請參考「前文脈絡」，將「最新句子」自然精準地翻譯成${target}。
-規則：只輸出「最新句子」的譯文，不要重複翻譯前文，也不要加任何解釋或引號。`
+              content: `你是專業的會議即時口譯員。請參考「前文脈絡」，將「最新句子」自然精準地翻譯成${target}。\n規則：只輸出「最新句子」的譯文，不要重複翻譯前文，也不要加任何解釋或引號。`
             },
             {
               role: 'user',
               content: contextText
-                ? `【前文脈絡】
-${contextText}
-
-【最新句子】
-${text}`
+                ? `【前文脈絡】\n${contextText}\n\n【最新句子】\n${text}`
                 : text
             }
           ]
@@ -456,10 +448,7 @@ ${text}`
 
   function appendSubtitle(orig, trans) {
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    logs.push(`[${time}]
-原文：${orig}
-譯文：${trans}
-`);
+    logs.push(`[${time}]\n原文：${orig}\n譯文：${trans}\n`);
 
     const card = document.createElement('div');
     card.className = 'card';
@@ -503,14 +492,9 @@ ${text}`
           messages: [
             {
               role: 'system',
-              content: `你是專業的跨國會議秘書。請根據以下會議雙語逐字稿，用「繁體中文」整理出清晰精簡的會議紀錄，包含四個區塊：
-1. 【會議主旨與簡短摘要】（2-3 句話）
-2. 【核心討論重點】（條列式）
-3. 【決議事項】（若無則寫「本次無明確決議」）
-4. 【待辦事項 Action Items】（列出項目、負責人與期限，若逐字稿未提及負責人/期限請標註「待確認」）`
+              content: `你是專業的跨國會議秘書。請根據以下會議雙語逐字稿，用「繁體中文」整理出清晰精簡的會議紀錄，包含四個區塊：\n1. 【會議主旨與簡短摘要】（2-3 句話）\n2. 【核心討論重點】（條列式）\n3. 【決議事項】（若無則寫「本次無明確決議」）\n4. 【待辦事項 Action Items】（列出項目、負責人與期限，若逐字稿未提及負責人/期限請標註「待確認」）`
             },
-            { role: 'user', content: logs.join('
-') }
+            { role: 'user', content: logs.join('\n') }
           ]
         })
       });
@@ -552,14 +536,9 @@ ${text}`
     if (!logs.length) return alert('目前還沒有字幕紀錄');
     let content = '';
     if (latestSummary) {
-      content += `========== AI 會議重點與待辦事項 ==========
-${latestSummary}
-
-`;
+      content += `========== AI 會議重點與待辦事項 ==========\n${latestSummary}\n\n`;
     }
-    content += `========== 完整雙語逐字稿 ==========
-${logs.join('
-')}`;
+    content += `========== 完整雙語逐字稿 ==========\n${logs.join('\n')}`;
 
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const a = document.createElement('a');
