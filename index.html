@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>會議即時雙語字幕 (VAD + 上下文 + AI 摘要)</title>
+  <title>會議即時雙語字幕 (雙向互譯 + 混音 + AI 摘要)</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -137,12 +137,15 @@
   <input type="password" id="apiKey" placeholder="貼上 OpenAI API Key (sk-...)" />
   <select id="audioSource">
     <option value="mic">🎙️ 麥克風 (iPhone / 電腦通用)</option>
-    <option value="tab">💻 會議分頁音訊 (僅限電腦 Chrome/Edge)</option>
+    <option value="both">🎧 分頁 + 麥克風混音 (電腦戴耳機開會推薦)</option>
+    <option value="tab">💻 僅會議分頁音訊 (電腦 Chrome/Edge)</option>
   </select>
   <select id="targetLang">
-    <option value="繁體中文">翻譯成：繁體中文</option>
-    <option value="英文">翻譯成：英文</option>
-    <option value="日文">翻譯成：日文</option>
+    <option value="bi-zh-en" selected>🔄 中 ⇄ 英 雙向互譯</option>
+    <option value="bi-zh-ja">🔄 中 ⇄ 日 雙向互譯</option>
+    <option value="單向-繁體中文">➡️ 單向翻譯成：繁體中文</option>
+    <option value="單向-英文">➡️ 單向翻譯成：英文</option>
+    <option value="單向-日文">➡️ 單向翻譯成：日文</option>
   </select>
   <select id="vadThreshold" title="靜音偵測靈敏度">
     <option value="12">收音：安靜環境 (靈敏)</option>
@@ -200,7 +203,7 @@
 
   // 狀態變數
   let isRecording = false;
-  let activeStream = null;
+  let rawStreams = [];
   let audioStream = null;
   let recorder = null;
   let audioCtx = null;
@@ -243,36 +246,97 @@
     }
   }
 
+  function cleanupStreams() {
+    rawStreams.forEach(s => {
+      if (s) s.getTracks().forEach(t => t.stop());
+    });
+    rawStreams = [];
+    audioStream = null;
+  }
+
   startBtn.onclick = async () => {
     const key = apiKeyEl.value.trim();
     if (!key) return alert('請先輸入 OpenAI API Key');
 
+    const mode = sourceEl.value;
     try {
-      if (sourceEl.value === 'tab') {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+
+      if (mode === 'tab' || mode === 'both') {
         if (!navigator.mediaDevices.getDisplayMedia) {
+          audioCtx.close().catch(() => {});
+          audioCtx = null;
           return alert('此裝置不支援擷取分頁音訊，請切換為「麥克風」模式。');
         }
-        activeStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-        const tracks = activeStream.getAudioTracks();
-        if (!tracks.length) {
-          activeStream.getTracks().forEach(t => t.stop());
-          return alert('未偵測到音訊！請在分享視窗中勾選「同時分享分頁音訊」。');
+        const tabStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        rawStreams.push(tabStream);
+
+        const tabAudioTracks = tabStream.getAudioTracks();
+        if (!tabAudioTracks.length) {
+          cleanupStreams();
+          audioCtx.close().catch(() => {});
+          audioCtx = null;
+          return alert('未偵測到分頁音訊！請在分享視窗中選擇「分頁」，並勾選「同時分享分頁音訊」。');
         }
-        audioStream = new MediaStream(tracks);
+
+        // 若使用者點擊瀏覽器原生的「停止共用」按鈕，自動停止錄音
+        tabAudioTracks[0].onended = () => {
+          if (isRecording) stopBtn.click();
+        };
+
+        const tabOnlyAudio = new MediaStream(tabAudioTracks);
+
+        if (mode === 'both') {
+          const micStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+          });
+          rawStreams.push(micStream);
+
+          // 使用 Web Audio API 將「分頁音訊 + 麥克風」混音成單一音軌（不回放至喇叭避免回音）
+          const mixer = audioCtx.createGain();
+          const destination = audioCtx.createMediaStreamDestination();
+          const tabSource = audioCtx.createMediaStreamSource(tabOnlyAudio);
+          const micSource = audioCtx.createMediaStreamSource(micStream);
+
+          tabSource.connect(mixer);
+          micSource.connect(mixer);
+          mixer.connect(destination);
+          mixer.connect(analyser);
+
+          audioStream = destination.stream;
+        } else {
+          const tabSource = audioCtx.createMediaStreamSource(tabOnlyAudio);
+          tabSource.connect(analyser);
+          audioStream = tabOnlyAudio;
+        }
       } else {
-        activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        audioStream = activeStream;
+        const micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        rawStreams.push(micStream);
+        const micSource = audioCtx.createMediaStreamSource(micStream);
+        micSource.connect(analyser);
+        audioStream = micStream;
       }
 
       isRecording = true;
       startBtn.style.display = 'none';
       stopBtn.style.display = 'inline-block';
-      statusEl.textContent = '狀態：🔴 智慧聆聽中（會在對方停頓時自動翻譯）...';
+      const modeLabel = mode === 'both' ? '雙向混音聆聽中' : '智慧聆聽中';
+      statusEl.textContent = `狀態：🔴 ${modeLabel}（會在停頓時自動翻譯）...`;
 
       await requestWakeLock();
-      startVAD(audioStream);
+      startVADLoop();
       recordChunk();
     } catch (err) {
+      cleanupStreams();
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
       alert('無法取得音訊權限：' + err.message);
     }
   };
@@ -286,10 +350,7 @@
       audioCtx.close().catch(() => {});
       audioCtx = null;
     }
-    if (activeStream) {
-      activeStream.getTracks().forEach(t => t.stop());
-      activeStream = null;
-    }
+    cleanupStreams();
     releaseWakeLock();
     meterBar.style.width = '0%';
     startBtn.style.display = 'inline-block';
@@ -297,18 +358,11 @@
     statusEl.textContent = '狀態：已停止';
   };
 
-  function startVAD(stream) {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-    const source = audioCtx.createMediaStreamSource(stream);
-    analyser = audioCtx.createAnalyser();
-    analyser.fftSize = 512;
-    source.connect(analyser);
-
+  function startVADLoop() {
     const dataArray = new Uint8Array(analyser.frequencyBinCount);
 
     vadTimer = setInterval(() => {
-      if (!isRecording || !recorder || recorder.state !== 'recording') return;
+      if (!isRecording || !recorder || recorder.state !== 'recording' || !analyser) return;
 
       analyser.getByteFrequencyData(dataArray);
       const avgVolume = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
@@ -342,7 +396,7 @@
   }
 
   function recordChunk() {
-    if (!isRecording) return;
+    if (!isRecording || !audioStream) return;
     const mimeType = getSupportedMimeType();
     const chunks = [];
     chunkStartTime = Date.now();
@@ -379,6 +433,17 @@
     isProcessingQueue = false;
   }
 
+  function buildTranslationPrompt(mode) {
+    if (mode === 'bi-zh-en') {
+      return '你是專業的會議即時雙向口譯員。請參考「前文脈絡」，自動判斷「最新句子」的語言並進行雙向翻譯：\n- 若「最新句子」主要為中文，請自然精準地翻譯成英文。\n- 若「最新句子」主要為英文（或其他外語），請自然精準地翻譯成繁體中文。\n規則：只輸出「最新句子」的譯文，不要重複翻譯前文，不要加上語言標籤、引號或任何解釋。';
+    }
+    if (mode === 'bi-zh-ja') {
+      return '你是專業的會議即時雙向口譯員。請參考「前文脈絡」，自動判斷「最新句子」的語言並進行雙向翻譯：\n- 若「最新句子」主要為中文，請自然有禮地翻譯成日文。\n- 若「最新句子」主要為日文（或其他外語），請自然精準地翻譯成繁體中文。\n規則：只輸出「最新句子」的譯文，不要重複翻譯前文，不要加上語言標籤、引號或任何解釋。';
+    }
+    const target = mode.replace('單向-', '');
+    return `你是專業的會議即時口譯員。請參考「前文脈絡」，將「最新句子」自然精準地翻譯成${target}。\n規則：只輸出「最新句子」的譯文，不要重複翻譯前文，也不要加任何解釋或引號。`;
+  }
+
   async function processAudio(blob, filename) {
     const key = apiKeyEl.value.trim();
     if (!key) return;
@@ -403,8 +468,7 @@
       const text = (sttData.text || '').trim();
       if (!text || text.length < 2) return;
 
-      // 2. 帶入前 2 句上下文進行翻譯
-      const target = langEl.value;
+      // 2. 帶入前 2 句上下文進行雙向或單向翻譯
       const contextText = recentHistory
         .map(h => `原文：${h.orig}\n譯文：${h.trans}`)
         .join('\n---\n');
@@ -416,10 +480,7 @@
           model: 'gpt-4o-mini',
           temperature: 0.2,
           messages: [
-            {
-              role: 'system',
-              content: `你是專業的會議即時口譯員。請參考「前文脈絡」，將「最新句子」自然精準地翻譯成${target}。\n規則：只輸出「最新句子」的譯文，不要重複翻譯前文，也不要加任何解釋或引號。`
-            },
+            { role: 'system', content: buildTranslationPrompt(langEl.value) },
             {
               role: 'user',
               content: contextText
@@ -492,7 +553,7 @@
           messages: [
             {
               role: 'system',
-              content: `你是專業的跨國會議秘書。請根據以下會議雙語逐字稿，用「繁體中文」整理出清晰精簡的會議紀錄，包含四個區塊：\n1. 【會議主旨與簡短摘要】（2-3 句話）\n2. 【核心討論重點】（條列式）\n3. 【決議事項】（若無則寫「本次無明確決議」）\n4. 【待辦事項 Action Items】（列出項目、負責人與期限，若逐字稿未提及負責人/期限請標註「待確認」）`
+              content: '你是專業的跨國會議秘書。請根據以下會議雙語逐字稿，用「繁體中文」整理出清晰精簡的會議紀錄，包含四個區塊：\n1. 【會議主旨與簡短摘要】（2-3 句話）\n2. 【核心討論重點】（條列式）\n3. 【決議事項】（若無則寫「本次無明確決議」）\n4. 【待辦事項 Action Items】（列出項目、負責人與期限，若逐字稿未提及負責人/期限請標註「待確認」）'
             },
             { role: 'user', content: logs.join('\n') }
           ]
